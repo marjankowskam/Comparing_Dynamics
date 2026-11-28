@@ -1,7 +1,9 @@
 """Continue a saved quench with deterministic GD and an automatic stopping rule.
 
 The original quench is read-only. All step counts include its completed steps.
-See README.md for the three-line notebook call and exact stopping/saving policy.
+Backtracking is bounded by base_lr / 8 by default, with a relative floating-point
+allowance in the loss comparison. Hitting a numerical limit is NOT convergence.
+Only converged or budget-completed results are reused without another attempt.
 """
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -19,7 +21,7 @@ from tqdm.auto import tqdm
 from .runs import get_model_state, load_config, safe_filename, state_hash, torch_load
 
 
-PROTOCOL = 'extended_quench_v1'
+PROTOCOL = 'extended_quench_v2_bounded_backtracking'
 
 
 @dataclass(frozen=True)
@@ -35,13 +37,15 @@ class QuenchOptions:
     save_steps: tuple = (80_000, 160_000)
     armijo: float = 1e-4
     shrink: float = 0.5
+    max_lr_halvings: int = 3  # global floor: base_lr * shrink ** max_lr_halvings
+    loss_roundoff_factor: float = 8.0  # relative comparison allowance, in dtype eps
     min_lr: float = 1e-12
     max_backtracks: int = 30
     eval_seed: int = 20260930
     n_eval: int = 512
 
     def __post_init__(self):
-        for key in ('grad_tol', 'drift_tol', 'min_lr'):
+        for key in ('grad_tol', 'drift_tol', 'min_lr', 'loss_roundoff_factor'):
             if not math.isfinite(getattr(self, key)) or getattr(self, key) <= 0:
                 raise ValueError(f'{key} must be finite and positive')
         for key in ('window_steps', 'stable_windows', 'max_steps', 'log_every',
@@ -52,6 +56,8 @@ class QuenchOptions:
             raise ValueError('Require 0 <= min_steps < max_steps')
         if not 0 < self.shrink < 1 or not 0 < self.armijo < 1:
             raise ValueError('shrink and armijo must lie in (0, 1)')
+        if not isinstance(self.max_lr_halvings, int) or self.max_lr_halvings < 0:
+            raise ValueError('max_lr_halvings must be a nonnegative integer')
         if any(not isinstance(s, int) or s < 0 for s in self.save_steps):
             raise ValueError('save_steps must contain nonnegative integers')
 
@@ -124,6 +130,7 @@ def relax_gd(model, objective, *, base_lr, start_step=40_000,
     device = next(model.parameters()).device
     anchor = engine['anchor'].to(device)
     window_duration = options.window_steps * base_lr
+    lr_floor = max(options.min_lr, base_lr * options.shrink ** options.max_lr_halvings)
     status = 'running'
     bar = tqdm(total=options.max_steps, initial=engine['step'],
                desc='Extended quench', leave=False, disable=not progress)
@@ -162,6 +169,9 @@ def relax_gd(model, objective, *, base_lr, start_step=40_000,
 
             record = dict(step=engine['step'], loss=value, grad_norm=grad_norm,
                           lr=engine['lr'], flow_time=engine['flow_time'],
+                          lr_floor=lr_floor,
+                          loss_roundoff_tol=(options.loss_roundoff_factor *
+                                             torch.finfo(loss.dtype).eps * abs(value)),
                           window_time=engine['window_time'], relative_drift=drift,
                           stable_windows=engine['passes'], backtracks=engine['backtracks'],
                           weight_norm=float(w.double().norm()), status=status)
@@ -191,28 +201,35 @@ def relax_gd(model, objective, *, base_lr, start_step=40_000,
 
             # Try one larger step after a prior reduction, capped at the original lr.
             # No momentum or preconditioning: the search direction is always -g.
-            trial_lr = min(base_lr, engine['lr'] / options.shrink)
+            trial_lr = min(base_lr, max(lr_floor, engine['lr'] / options.shrink))
             accepted = False
+            failure_status = 'line_search_failed'
+            trial_value = float('nan')
             for _ in range(options.max_backtracks + 1):
-                if trial_lr < options.min_lr:
-                    break
                 candidate = w - trial_lr * g
                 if g2 > 0 and torch.equal(candidate, w):
+                    failure_status = 'precision_stalled'
                     break  # finite-precision stagnation is NOT convergence
                 _put_vector(model, candidate)
                 with torch.no_grad():
                     trial_value = float(objective())
-                # No additive loss tolerance: a tiny lr must not permit uphill steps.
-                target = value - options.armijo * trial_lr * g2
+                # Account for finite-precision loss comparisons without changing
+                # gradient/drift tolerances or allowing a large absolute increase.
+                target = (value - options.armijo * trial_lr * g2 +
+                          record['loss_roundoff_tol'])
                 if math.isfinite(trial_value) and trial_value <= target:
                     accepted = True
                     break
                 engine['backtracks'] += 1
-                trial_lr *= options.shrink
+                if trial_lr <= lr_floor:
+                    failure_status = 'step_size_limit'
+                    break
+                trial_lr = max(lr_floor, trial_lr * options.shrink)
             if not accepted:
                 _put_vector(model, w)
-                status = 'line_search_failed'
+                status = failure_status
                 record['backtracks'] = engine['backtracks']
+                record.update(last_trial_lr=trial_lr, last_trial_loss=trial_value)
                 emit(True)
                 break
             engine['lr'] = trial_lr
@@ -321,10 +338,13 @@ def extend_quench(row, *, checkpoint_dir, quench_dir, source_path=None,
         result = torch_load(final_path)
         if _digest(result['extension_identity']) != _digest(identity):
             raise ValueError(f'Extension identity mismatch: {final_path}')
-        return result, final_path, result['status']
+        if result['status'] in ('converged', 'max_steps'):
+            return result, final_path, result['status']
     recovered = torch_load(recovery_path) if recovery_path.is_file() else None
     if recovered and _digest(recovered['extension_identity']) != _digest(identity):
         raise ValueError(f'Extension identity mismatch: {recovery_path}')
+    if recovered and recovered['engine'].get('status') == 'non_finite':
+        recovered = None  # retry from the original finite source, not invalid weights
 
     task = build_task_for_model(model, cfg, device)
     full_data, weights = task.get_full_data(), task.initial_loss_weights()
@@ -405,7 +425,7 @@ def extend_quench(row, *, checkpoint_dir, quench_dir, source_path=None,
                   parent_loss=parent_loss, parent_grad_norm=states[0].get('grad_norm'),
                   parent_accuracy=states[0].get('test_accuracy'), final_loss=final['loss'],
                   final_grad_norm=final['grad_norm'], final_accuracy=final['test_accuracy'],
-                  quench_lr=base_lr, quench_lr_mode='backtracking', final_lr=engine['lr'],
+                  quench_lr=base_lr, quench_lr_mode='bounded_backtracking', final_lr=engine['lr'],
                   flow_time=engine['flow_time'], status=engine['status'],
                   converged=engine['status'] == 'converged', extended_protocol=PROTOCOL,
                   extension_identity=identity, eval_indices=eval_indices,
