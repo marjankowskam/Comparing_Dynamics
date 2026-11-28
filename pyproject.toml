@@ -9,4 +9,4 @@ description = "Experiments for comparing neural network learning dynamics"
 requires-python = ">=3.10"
 
 [tool.setuptools.packages.find]
-include = ["comparing_dynamics*", "scripts*"]
+include = ["comparing_dynamics*", "scripts*", "unireps*"]
