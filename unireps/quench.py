@@ -269,3 +269,313 @@ def load_or_run_quench(row, *, checkpoint_dir, quench_dir, eval_data, eval_indic
     torch.save(q, temp_path)
     temp_path.replace(path)
     return q, path, 'new'
+                           
+def extend_quenches(
+    runs, *, checkpoint_dir, quench_dir, device=None,
+    eval_seed=20260930, n_eval=512, continue_on_error=False,
+):
+    """Verified 40k -> 80k, fixed LR, no convergence stopping."""
+    import math
+    import pandas as pd
+    from types import SimpleNamespace
+    from . import runs as ur, metrics as um
+
+    device = torch.device(
+        device or ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    root = Path(quench_dir) / "fixed_80k"
+    root.mkdir(parents=True, exist_ok=True)
+    index_path = root / "quench_files.csv"
+    index = pd.read_csv(index_path) if index_path.exists() else pd.DataFrame()
+    results = []
+
+    def save(obj, path):
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        torch.save(obj, temporary)
+        temporary.replace(path)
+
+    def save_csv(frame, path):
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        frame.to_csv(temporary, index=False)
+        temporary.replace(path)
+
+    assert runs.run_id.is_unique, "Expected one row per run_id."
+
+    for number, row in enumerate(runs.itertuples(index=False), 1):
+        entry = {
+            key: getattr(row, key) for key in (
+                "run_id", "experiment", "weight_decay", "lr",
+                "batch_size", "seed", "listed_trivial",
+            ) if hasattr(row, key)
+        }
+        entry.update(status="error", error="", quench_path_80k=None)
+        print(f"[{number}/{len(runs)}] {row.run_id}", flush=True)
+
+        try:
+            config_dir = next(
+                folder for folder in (
+                    Path(checkpoint_dir),
+                    Path(checkpoint_dir) / "extended_preparation",
+                )
+                if (folder / f"Config_{row.run_id}").is_file()
+            )
+            cfg = load_run_config(row.run_id, config_dir)
+            if "under" in cfg.task_name.lower():
+                cfg.task_name = "mnist"
+
+            lr = float(getattr(
+                row, "quench_lr",
+                0.01 if cfg.task_name == "mnist" else 0.003,
+            ))
+            assert math.isfinite(lr) and lr > 0
+
+            parent = get_model_state(torch_load(row.parent_path))
+            parent_hash = state_hash(parent)
+            model = build_model_from_state(parent, cfg, device)
+            task = build_task_for_model(model, cfg, device)
+            data = task.get_full_data()
+            weights = task.initial_loss_weights()
+            parent_vector = parameters_to_vector(model)
+
+            indices = torch.randperm(
+                len(data[0]),
+                generator=torch.Generator().manual_seed(eval_seed),
+            )[:n_eval]
+            eval_data = tuple(x[indices.to(x.device)] for x in data)
+
+            # Prefer the existing 40k path, regardless of its old CKA subset.
+            source_path = getattr(row, "quench_path", None)
+            source = None
+            if isinstance(source_path, (str, Path)) and Path(source_path).is_file():
+                candidate = canonical_result(torch_load(source_path))
+                evidence = []
+                identity = candidate.get("cache_identity") or {}
+                for digest in (
+                    identity.get("parent_hash"), candidate.get("parent_hash")
+                ):
+                    if digest is not None:
+                        evidence.append(digest == parent_hash)
+                if "parent_parameters" in candidate:
+                    evidence.append(torch.equal(
+                        candidate["parent_parameters"].cpu(),
+                        parent_vector.cpu(),
+                    ))
+                initial = candidate["states"].get(0, {})
+                if "model_state_dict" in initial:
+                    evidence.append(
+                        state_hash(initial["model_state_dict"]) == parent_hash
+                    )
+
+                correct = (
+                    evidence and all(evidence)
+                    and int(candidate.get("steps", -1)) == 40_000
+                    and float(candidate.get("quench_lr", -1)) == lr
+                    and not candidate.get("extended_protocol")
+                )
+                old_config = identity.get("config")
+                if correct and old_config:
+                    old_config = (
+                        json.loads(old_config)
+                        if isinstance(old_config, str) else old_config
+                    )
+                    correct = all(
+                        stable_signature(old_config.get(key))
+                        == stable_signature(getattr(cfg, key))
+                        for key in ("model_name", "model_params", "task_params")
+                    )
+                if correct:
+                    source = candidate
+
+            # Missing/unmatched source: use the existing original quench code.
+            if source is None:
+                source, source_path, _ = load_or_run_quench(
+                    row, checkpoint_dir=config_dir, quench_dir=quench_dir,
+                    eval_data=eval_data, eval_indices=indices,
+                    eval_seed=eval_seed, device=device, quench_lr=lr,
+                    max_steps=40_000, allow_legacy=False, run_missing=True,
+                )
+
+            source_state = get_model_state(
+                source if "model_state_dict" in source
+                else source["states"][40_000]
+            )
+            identity = dict(
+                protocol="fixed_40k_to_80k_v1",
+                parent_hash=parent_hash,
+                source_hash=state_hash(source_state),
+                config=stable_signature(vars(cfg)),
+                lr=lr, eval_indices=indices.tolist(), target_steps=80_000,
+            )
+            tag = hashlib.sha256(
+                stable_signature(identity).encode()
+            ).hexdigest()[:16]
+            folder = root / f"{safe_filename(row.run_id)}_{tag}"
+            folder.mkdir(exist_ok=True)
+            recovery_path = folder / "recovery.pt"
+            final_path = folder / "result.pt"
+            entry.update(
+                parent_path=str(row.parent_path),
+                parent_hash=parent_hash,
+                quench_path_40k=str(source_path),
+                diagnostics_path=str(folder / "diagnostics.csv"),
+            )
+
+            cached_path = (
+                final_path if final_path.exists() else recovery_path
+            )
+            saved = torch_load(cached_path) if cached_path.exists() else None
+
+            if saved is not None:
+                assert saved["identity"] == identity, "Checkpoint identity mismatch."
+                step, states = int(saved["steps"]), saved["states"]
+                assert 40_000 <= step <= 80_000
+                model.load_state_dict(saved["model_state_dict"])
+            else:
+                # Retain old scalar histories, but never mix old CKA subsets.
+                scalar_keys = (
+                    "loss", "grad_norm", "weight_norm",
+                    "normalized_displacement", "train_accuracy", "test_accuracy",
+                )
+                states = {
+                    int(t): {k: v[k] for k in scalar_keys if k in v}
+                    for t, v in source["states"].items() if int(t) < 40_000
+                }
+                states[0] = record_state(
+                    model, task, data, weights, parent_vector,
+                    0, eval_data, device,
+                )
+                model.load_state_dict(source_state)
+                step = 40_000
+
+            def record():
+                measurement = record_state(
+                    model, task, data, weights, parent_vector,
+                    step, eval_data, device,
+                )
+                reps = measurement["representations"]
+                if step % 10_000 == 0:
+                    reference = (
+                        reps if step == 40_000
+                        else states[40_000]["representations"]
+                    )
+                    layers = [k for k in reps if k != "logits"]
+                    measurement["cka_parent_layers"] = {
+                        k: um.linear_cka(states[0]["representations"][k], reps[k])
+                        for k in layers
+                    }
+                    measurement["cka_40k_layers"] = {
+                        k: um.linear_cka(reference[k], reps[k]) for k in layers
+                    }
+                    measurement["cka_parent_mean"] = um.layer_mean_cka(
+                        states[0]["representations"], reps, layers
+                    )
+                    measurement["cka_40k_mean"] = um.layer_mean_cka(
+                        reference, reps, layers
+                    )
+                else:
+                    measurement.pop("representations")
+
+                assert math.isfinite(measurement["loss"]), "Non-finite loss."
+                assert math.isfinite(measurement["grad_norm"]), "Non-finite gradient."
+                measurement["lr"] = lr
+                states[step] = measurement
+                model.eval()
+
+            def checkpoint():
+                final = states[step]
+                payload = dict(
+                    identity=identity, run_id=row.run_id,
+                    parent_hash=parent_hash, parent_path=str(row.parent_path),
+                    source_quench_path=str(source_path),
+                    model_state_dict={
+                        k: v.detach().cpu().clone()
+                        for k, v in model.state_dict().items()
+                    },
+                    parameters=parameters_to_vector(model).cpu(),
+                    parent_parameters=parent_vector.cpu(),
+                    states=states, steps=step, quench_lr=lr,
+                    eval_indices=indices, eval_seed=eval_seed,
+                    final_loss=final["loss"],
+                    final_grad_norm=final["grad_norm"],
+                    final_accuracy=final["test_accuracy"],
+                    parent_loss=states[0]["loss"],
+                    parent_grad_norm=states[0]["grad_norm"],
+                    parent_accuracy=states[0]["test_accuracy"],
+                    status="completed" if step == 80_000 else "running",
+                )
+                save(payload, recovery_path)
+                scalar_rows = [
+                    dict(step=t, **{
+                        k: v for k, v in measurement.items()
+                        if k != "step" and isinstance(v, (int, float, str))
+                    })
+                    for t, measurement in sorted(states.items())
+                ]
+                save_csv(pd.DataFrame(scalar_rows), folder / "diagnostics.csv")
+                if step == 80_000:
+                    save(payload, final_path)
+
+            if saved is None:
+                record()
+                expected_loss = source.get(
+                    "final_loss", source["states"][40_000].get("loss")
+                )
+                if expected_loss is not None:
+                    assert math.isclose(
+                        states[40_000]["loss"], float(expected_loss),
+                        rel_tol=5e-5, abs_tol=1e-6,
+                    ), "40k loss disagrees with the current objective."
+                checkpoint()
+
+            model.eval()
+            optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+            for next_step in tqdm(
+                range(step + 1, 80_001),
+                desc=f"{row.run_id}: to 80k", leave=False,
+            ):
+                optimizer.zero_grad(set_to_none=True)
+                loss = full_batch_loss(model, task, data, weights)
+                if not bool(torch.isfinite(loss)):
+                    raise FloatingPointError("Non-finite loss; recovery retained.")
+                loss.backward()
+                if any(
+                    p.grad is not None and not bool(torch.isfinite(p.grad).all())
+                    for p in model.parameters()
+                ):
+                    raise FloatingPointError("Non-finite gradient; recovery retained.")
+                optimizer.step()
+                step = next_step
+                if step % 1_000 == 0:
+                    record()
+                    checkpoint()
+
+            # Handles interruption after the final recovery save but before result.pt.
+            if not final_path.exists():
+                checkpoint()
+            entry.update(
+                status="completed", steps=step, quench_lr=lr,
+                quench_path_80k=str(final_path),
+                final_loss=states[step]["loss"],
+                final_grad_norm=states[step]["grad_norm"],
+            )
+            print(f"  Completed: {step} total steps", flush=True)
+
+        except KeyboardInterrupt:
+            entry.update(
+                status="interrupted",
+                error="Resume from the last saved 1k checkpoint by rerunning.",
+            )
+            raise
+        except Exception as exc:
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            print(f"  ERROR: {entry['error']}", flush=True)
+            if not continue_on_error:
+                raise
+        finally:
+            results.append(entry)
+            if not index.empty:
+                index = index.loc[~index.run_id.eq(row.run_id)]
+            index = pd.concat([index, pd.DataFrame([entry])], ignore_index=True)
+            save_csv(index, index_path)
+
+    return pd.DataFrame(results)
